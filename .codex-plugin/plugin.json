@@ -1,0 +1,25 @@
+{
+  "name": "vb-transporter",
+  "version": "0.1.1",
+  "description": "Подготовка, загрузка и проверка релизов мобильных приложений в App Store Connect и Google Play из репозитория продукта.",
+  "author": {
+    "name": "VB"
+  },
+  "skills": "./skills/",
+  "requires_local_executor": true,
+  "interface": {
+    "displayName": "VB Transporter",
+    "shortDescription": "Дистрибуция приложений в App Store и Google Play",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Подготовь дистрибуцию этого приложения в App Store и Google Play",
+      "Проверь, какие материалы уже загружены в магазины"
+    ],
+    "composerIcon": "./assets/vb-transporter.png",
+    "logo": "./assets/vb-transporter.png"
+  }
+}

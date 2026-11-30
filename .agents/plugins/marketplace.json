@@ -1,0 +1,10 @@
+{
+  "name": "vb-transporter-local",
+  "interface": {"displayName": "VB Transporter"},
+  "plugins": [{
+    "name": "vb-transporter",
+    "source": {"source": "local", "path": "./"},
+    "policy": {"installation": "AVAILABLE", "authentication": "ON_INSTALL"},
+    "category": "Productivity"
+  }]
+}
