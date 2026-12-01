@@ -43,6 +43,11 @@ def parser():
         group.add_argument('--store', choices=STORES, action='append', help='Repeat to select both stores')
         if name not in ('intake', 'plan'):
             group.add_argument('--profile', type=Path, help='Private account profile outside the product repository')
+        if name == 'verify':
+            group.add_argument('--for-review', action='store_true',
+                               help='Check release readiness and identify steps that require a store console')
+            group.add_argument('--receipt', type=Path, metavar='FILE',
+                               help='Save the --for-review report to a new JSON file')
     group = commands.add_parser('asset', help='Validate or stage a real store image')
     group.add_argument('source', type=Path)
     group.add_argument('--store', choices=STORES, required=True)
@@ -152,6 +157,7 @@ def run_stores(args):
     if not selected:
         raise ValueError('Select a store and add its product configuration under platforms')
     online = args.action not in ('plan', 'intake')
+    action = 'readiness' if args.action == 'verify' and getattr(args, 'for_review', False) else args.action
     profile = get_profile(args.profile or os.getenv('VB_TRANSPORTER_PROFILE'), root) if online else {}
     stores = {}
     for store in selected:
@@ -165,7 +171,7 @@ def run_stores(args):
                 if args.action in ('plan', 'apply', 'submit'):
                     validate_listing(store, app)
                 auth = credentials_for(store, profile, root) if online else {}
-                result = adapter(store, args.action, manifest, root, auth)
+                result = adapter(store, action, manifest, root, auth)
                 if args.action == 'plan':
                     result['unconfirmedReleaseInputs'] = intake(store, app, manifest)['unconfirmedReleaseInputs']
                     if result.get('invalidInputs'):
@@ -212,7 +218,16 @@ def dispatch(args):
         with destination.open('x', encoding='utf-8') as output:
             output.write(payload)
         return {'status': 'initialized', 'manifest': str(destination), 'stores': list(manifest['platforms'])}
-    return run_stores(args)
+    receipt = getattr(args, 'receipt', None)
+    if receipt and not args.for_review:
+        raise ValueError('--receipt requires --for-review')
+    if receipt and receipt.exists():
+        raise FileExistsError('The receipt already exists. Choose a new output file.')
+    result = run_stores(args)
+    if receipt:
+        with receipt.open('x', encoding='utf-8') as output:
+            output.write(json.dumps(result, indent=2, ensure_ascii=False) + '\n')
+    return result
 
 
 def main(argv=None):

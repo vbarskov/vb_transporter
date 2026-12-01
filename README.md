@@ -51,10 +51,13 @@ bin/vb-transporter plan --manifest /path/to/product/distribution.json
 | `connect` | Проверка доступа к записи с выбранным bundle ID или package name. |
 | `apply` | Запись карточек, графики и каталога товаров. У Google карточка находится во временном edit, а товары записываются непосредственно в каталог. |
 | `verify` | Сравнение заявленных полей с фактическими ответами магазина. Проверяемый объём и расхождения выводятся отдельно для каждой платформы. |
+| `verify --for-review` | Проверка конкретной версии и сборки перед ревью. Отчёт содержит состояние заявки или трека и действия в консоли магазина. |
 | `upload` | Передача подписанной сборки. Обработку сборки проверяют отдельно. |
 | `submit` | Отправка конкретной версии на проверку с контролем ручного выпуска, когда это поддерживает магазин. |
 
 Например, `bin/vb-transporter verify --manifest /path/to/product/distribution.json --store apple` проверяет только App Store Connect. Профиль не нужен для локальных команд. При частичном результате CLI возвращает код 2 и JSON с состоянием каждого выбранного магазина. Для временных данных Play добавьте `.vb-transporter/` в исключения Git **продукта**.
+
+Командой `bin/vb-transporter verify --for-review --store apple --manifest /path/to/product/distribution.json --receipt /path/to/review-status.json` можно сохранить результат проверки в новый JSON-файл. Для Google Play укажите `--store google`. Проверка готовности читает данные магазина и возвращает ссылки на разделы, которые проверяются в консоли.
 
 В `plan` поле `unconfirmedReleaseInputs` перечисляет отсутствующие в манифесте сборку, её номер и скриншоты. При обновлении существующей карточки часть этих материалов уже может находиться в магазине. Перед записью CLI проверяет длину локализованных текстов, включая размер ключевых слов Apple в байтах. [Поля App Store](https://developer.apple.com/help/app-store-connect/reference/app-information/platform-version-information) · [Поля Google Play](https://support.google.com/googleplay/android-developer/answer/9859152)
 

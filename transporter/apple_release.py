@@ -99,6 +99,36 @@ def upload(api, app_id, config, root, credentials):
             "gaps": ["Run verify to check the processed build."]}
 
 
+def review_submission(api, app_id, platform, version_id, purchases):
+    submissions = api.list("/v1/apps/" + app_id + "/reviewSubmissions", {
+        "filter[platform]": platform, "include": "appStoreVersionForReview"})
+    required = {p["versionId"] for p in purchases.values() if p["versionState"] in {
+        "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW"}}
+    allowed = {p["versionId"] for p in purchases.values()}
+    matches = []
+    for submission in submissions:
+        state = attrs(submission).get("state")
+        linked_version = relation(submission, "appStoreVersionForReview")
+        if linked_version != version_id and (linked_version or state != "READY_FOR_REVIEW"):
+            continue
+        rows = api.list("/v1/reviewSubmissions/" + submission["id"] + "/items",
+                        {"include": "appStoreVersion,inAppPurchaseVersion"})
+        rows = [r for r in rows if attrs(r).get("state") != "REMOVED"]
+        version_items = [r["id"] for r in rows if relation(r, "appStoreVersion") == version_id]
+        if not version_items and linked_version != version_id:
+            continue
+        purchase_items = {pid for r in rows if (pid := relation(r, "inAppPurchaseVersion"))}
+        items_match = (len(version_items) == 1 and len(rows) == 1 + len(purchase_items)
+                       and required <= purchase_items <= allowed)
+        details = {"id": submission["id"], "state": state, "versionItemId": version_items[0] if version_items else None,
+                   "purchaseVersionIds": sorted(purchase_items), "itemsMatch": items_match}
+        matches.append(((state != "COMPLETE", attrs(submission).get("submittedDate") or ""), details))
+    if not matches:
+        return None
+    newest = max(order for order, _ in matches)
+    return first([details for order, details in matches if order == newest], "latest review submission for this version")
+
+
 def submit(api, app, config, version, build, purchases):
     app_id = app["id"]
     expected = {("appStoreVersion", version["id"])} | {("inAppPurchaseVersion", i) for i in purchases}

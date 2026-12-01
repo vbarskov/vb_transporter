@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
-from .apple_client import attrs, body, changed, first, ref
+from .apple_client import ApiError, attrs, body, changed, first, ref
 from .apple_media import relation
 
 TYPES = {"CONSUMABLE", "NON_CONSUMABLE", "NON_RENEWING_SUBSCRIPTION"}
@@ -46,20 +46,35 @@ def active_prices(prices):
             and (attrs(r).get("endDate") or "9999") > today]
 
 
-def app_commerce(api, app_id, cfg, gaps):
+def app_availability(api, app_id):
+    availability = api.get("/v1/apps/" + app_id + "/appAvailabilityV2", optional=True)
+    if not availability:
+        return None, set()
+    path = "/v2/appAvailabilities/" + availability["id"] + "/territoryAvailabilities"
+    available = {relation(r, "territory") for r in api.list(path, {"include": "territory"})
+                 if attrs(r).get("available")}
+    return availability, available - {None}
+
+
+def app_commerce(api, app_id, cfg, gaps, for_review=False):
     """Read back commercial settings that require an account operator to change."""
     base = "/v1/apps/" + app_id
-    if cfg.get("availability"):
-        desired = cfg["availability"]
-        availability = api.get(base + "/appAvailabilityV2", optional=True)
-        available = []
-        if availability:
-            path = "/v2/appAvailabilities/" + availability["id"] + "/territoryAvailabilities"
-            available = [relation(r, "territory") for r in api.list(path, {"include": "territory"})
-                         if attrs(r).get("available")]
-        if (set(available) != set(desired["territories"]) or not availability
-                or attrs(availability).get("availableInNewTerritories") != desired["availableInNewTerritories"]):
-            gaps.append("Set the declared app territories in App Store Connect > Pricing and Availability > App Availability.")
+    territory_count = None
+    desired = cfg.get("availability")
+    if desired or for_review:
+        try:
+            availability, available = app_availability(api, app_id)
+        except ApiError as exc:
+            if exc.status != 403 or not for_review:
+                raise
+        else:
+            territory_count = len(available)
+            availability_path = "App Store Connect > Pricing and Availability > App Availability."
+            if desired and (available != set(desired["territories"]) or not availability
+                            or attrs(availability).get("availableInNewTerritories") != desired["availableInNewTerritories"]):
+                gaps.append("Set the declared app territories in " + availability_path)
+            elif for_review and not available:
+                gaps.append("Select at least one app territory in " + availability_path)
     if cfg.get("price"):
         price = cfg["price"]
         territory = price["baseTerritory"]
@@ -73,8 +88,9 @@ def app_commerce(api, app_id, cfg, gaps):
                 if region and region["id"] == territory and point_id:
                     point = api.get("/v3/appPricePoints/" + point_id)
                     if Decimal(attrs(point)["customerPrice"]) == Decimal(str(price["customerPrice"])):
-                        return
+                        return territory_count
         gaps.append("Set the declared base territory and app price in App Store Connect > Pricing and Availability > App Pricing.")
+    return territory_count
 
 
 def commercial(api, row, spec, write, gaps):
@@ -137,9 +153,10 @@ def sync_purchases(api, app_id, specs, media, write, gaps, sync_row):
     pending = []
     states = {}
     if not specs:
-        return pending, False, states
+        return pending, [], states
     existing = api.list("/v1/apps/" + app_id + "/inAppPurchasesV2")
-    prior_approval = any(attrs(r).get("state") == "APPROVED" for r in existing)
+    approved_types = {attrs(r).get("inAppPurchaseType") for r in existing if attrs(r).get("state") in APPROVED}
+    pending_types = set()
     for spec in specs:
         pid = spec["productId"]
         if spec.get("type") not in TYPES:
@@ -166,10 +183,13 @@ def sync_purchases(api, app_id, specs, media, write, gaps, sync_row):
                 gaps.append(f"{pid}: purchase reference name or review notes differ.")
         wanted = localized_values(spec)
         versions = api.list("/v2/inAppPurchases/" + row["id"] + "/versions")
+        approved = [r for r in versions if attrs(r).get("state") in APPROVED]
+        if approved:
+            approved_types.add(spec["type"])
         active = [r for r in versions if attrs(r).get("state") in {DRAFT, "READY_FOR_REVIEW", "WAITING_FOR_REVIEW", "IN_REVIEW"}]
         version = first(active, pid + " active version")
         if not version:
-            version = first([r for r in versions if attrs(r).get("state") in APPROVED], pid + " approved version")
+            version = first(approved, pid + " approved version")
         locales = api.list("/v1/inAppPurchaseVersions/" + version["id"] + "/localizations") if version else []
         by_locale = {attrs(r)["locale"]: r for r in locales}
         mismatch = any(not by_locale.get(k) or changed(by_locale[k], v) for k, v in wanted.items())
@@ -185,6 +205,7 @@ def sync_purchases(api, app_id, specs, media, write, gaps, sync_row):
                            "versionId": version["id"], "versionState": state}
             if state in (DRAFT, "READY_FOR_REVIEW"):
                 pending.append(version["id"])
+                pending_types.add(spec["type"])
             if not by_locale and not wanted:
                 gaps.append(f"{pid}: add a localized product name and description.")
             for locale, desired in wanted.items():
@@ -205,4 +226,4 @@ def sync_purchases(api, app_id, specs, media, write, gaps, sync_row):
             if not screenshot or attrs(screenshot).get("assetDeliveryState", {}).get("state") != "COMPLETE":
                 gaps.append(f"{pid}: supply a reviewScreenshot showing this purchase in the app.")
         commercial(api, row, spec, write, gaps)
-    return pending, prior_approval, states
+    return pending, sorted(pending_types - approved_types), states

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "vb-transporter",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Подготовка, загрузка и проверка релизов мобильных приложений в App Store Connect и Google Play из репозитория продукта.",
   "author": {"name": "VB"},
   "keywords": ["app-store-connect", "google-play", "distribution"],

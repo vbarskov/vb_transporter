@@ -82,6 +82,9 @@ class GoogleWorkflowTest(unittest.TestCase):
         self.manifest = {'product': {}, 'platforms': {'google': self.app}}
         self.api = FakePlay()
         self.client = self.enter_patch(patch.object(google, 'PlayClient', return_value=self.api))
+        self.artifact = {'packageName': self.app['packageName'], 'versionCode': 2, 'versionName': '0.1.0',
+                         'targetSdk': 35, 'minSdk': 23, 'permissions': []}
+        self.inspector = self.enter_patch(patch.object(google, 'inspect_aab', return_value=self.artifact))
 
     def enter_patch(self, ctx):
         self.addCleanup(ctx.stop)
@@ -99,6 +102,8 @@ class GoogleWorkflowTest(unittest.TestCase):
         self.assertEqual(self.action('verify')['status'], 'verified')
         self.assertEqual(self.action('upload')['status'], 'uploaded')
         self.assertEqual(self.api.edits, 1)
+        uploads = [call for call in self.api.calls if call[0] == 'POST' and call[1].endswith('/bundles')]
+        self.assertEqual(len(uploads), 1)
         self.assertEqual(self.action('submit')['status'], 'blocked')
         self.assertFalse(any(path.endswith(':commit') for _, path, _, _ in self.api.calls))
         self.app['review'] = {'managedPublishingConfirmed': True, 'pendingChangesChecked': True}
@@ -107,6 +112,18 @@ class GoogleWorkflowTest(unittest.TestCase):
         commits = [call for call in self.api.calls if call[1].endswith(':commit')]
         self.assertEqual(len(commits), 1)
         self.assertEqual(commits[0][3]['changesInReviewBehavior'], 'ERROR_IF_IN_REVIEW')
+
+    def test_submit_retry_keeps_receipt_when_old_publication_is_no_longer_listed(self):
+        self.action('apply')
+        self.action('upload')
+        self.app['review'] = {'managedPublishingConfirmed': True, 'pendingChangesChecked': True}
+        self.assertEqual(self.action('submit')['status'], 'submitted')
+        self.api.lifecycle.pop(0)
+        receipt = self.action('submit')
+        self.assertEqual(receipt['status'], 'submitted')
+        self.assertEqual(receipt['versionCode'], '2')
+        self.assertEqual(receipt['track'], 'production')
+        self.assertEqual(sum(call[1].endswith(':commit') for call in self.api.calls), 1)
 
     def test_existing_wrong_bundle_is_blocked(self):
         self.api.bundles = [{'versionCode': 2, 'sha256': 'different'}]
@@ -184,10 +201,19 @@ class GoogleWorkflowTest(unittest.TestCase):
         self.assertEqual(updated[0]['purchaseOptions'][0]['buyOption'], {})
 
     def test_first_publication_requires_console(self):
-        self.app['review'] = {'managedPublishingConfirmed': True, 'pendingChangesChecked': True}
         self.api.lifecycle.clear()
-        self.assertIn('First publication', self.action('submit')['reason'])
-        self.assertFalse(any(path.endswith(':commit') for _, path, _, _ in self.api.calls))
+        result = self.action('submit')
+        self.assertIn('First publication', result['reason'])
+        self.assertEqual(result['publication'], {'kind': 'firstProduction', 'submission': 'console'})
+        self.assertIn('productionCountries', {check['id'] for check in result['consoleChecks']})
+        self.assertEqual(self.api.calls, [('GET', 'tracks/production/releases', None, None)])
+        self.assertFalse((self.root / '.vb-transporter').exists())
+
+    def test_production_update_requires_attestations_after_lifecycle_read(self):
+        result = self.action('submit')
+        self.assertIn('all pending changes', result['reason'])
+        self.assertEqual(self.api.calls, [('GET', 'tracks/production/releases', None, None)])
+        self.assertFalse((self.root / '.vb-transporter').exists())
 
     def test_null_optional_fields_preserve_existing_metadata(self):
         self.app['locales']['en-US']['video'] = None
@@ -208,6 +234,79 @@ class GoogleWorkflowTest(unittest.TestCase):
         self.assertEqual(plan['productIds'], ['extra'])
         self.assertGreaterEqual(len(plan['gaps']), 2)
         self.client.assert_not_called()
+
+    def test_plan_uses_aab_permissions_for_review_checks(self):
+        self.app['versionName'] = '0.1.0'
+        self.app['locales']['en-US']['video'] = 'https://youtu.be/store-listing-video'
+        self.artifact['permissions'] = ['com.google.android.gms.permission.AD_ID',
+                                        'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK']
+        plan = self.action('plan')
+        self.inspector.assert_called_once_with((self.root / 'release.aab').resolve(), 'com.example.app', '2', '0.1.0')
+        self.assertEqual(plan['artifact'], 'release.aab')
+        self.assertEqual(plan['artifactInspection'], self.artifact)
+        self.assertEqual(plan['publication']['kind'], 'unknown')
+        checks = {check['id']: check for check in plan['reviewChecks']}
+        self.assertTrue(checks['advertisingId']['evidence']['permissionDeclared'])
+        self.assertEqual(checks['foregroundService']['status'], 'missingVideo')
+        self.assertEqual(checks['foregroundService']['manifestField'], 'google.review.foregroundServiceVideos.mediaPlayback')
+        self.client.assert_not_called()
+
+    def test_service_video_references_are_local_evidence_and_respect_target_sdk(self):
+        self.artifact['permissions'] = ['android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK']
+        self.app['review'] = {'foregroundServiceVideos': {'mediaPlayback': 'https://youtu.be/review-video'}}
+        plan = self.action('plan')
+        checks = {check['id']: check for check in plan['reviewChecks']}
+        self.assertFalse(checks['advertisingId']['evidence']['permissionDeclared'])
+        self.assertEqual(checks['foregroundService']['status'], 'unconfirmed')
+        self.assertTrue(checks['foregroundService']['evidence']['videoProvided'])
+        self.artifact['targetSdk'] = 33
+        self.assertEqual([check['id'] for check in self.action('plan')['reviewChecks']], ['advertisingId'])
+        self.artifact['targetSdk'] = 32
+        self.assertEqual(self.action('plan')['reviewChecks'], [])
+
+    def test_invalid_aab_blocks_plan_and_upload_before_any_store_call(self):
+        self.inspector.side_effect = ValueError('package name does not match')
+        plan = self.action('plan')
+        self.assertEqual(plan['status'], 'blocked')
+        self.assertIn('package name does not match', plan['invalidInputs'][0])
+        self.assertEqual(self.action('upload')['status'], 'blocked')
+        self.client.assert_not_called()
+        self.assertFalse((self.root / '.vb-transporter').exists())
+
+    def test_readiness_reads_exact_release_without_creating_or_touching_an_edit(self):
+        self.api.lifecycle.extend([
+            {'activeArtifacts': [{'versionCode': 3}], 'releaseLifecycleState': 'RELEASE_LIFECYCLE_STATE_PUBLISHED'},
+            {'activeArtifacts': [{'versionCode': 2}], 'releaseLifecycleState': 'RELEASE_LIFECYCLE_STATE_IN_REVIEW'},
+        ])
+        result = self.action('readiness')
+        self.assertEqual(result['status'], 'submitted')
+        self.assertEqual(result['publication'], {'kind': 'productionUpdate', 'submission': 'attestationsRequired'})
+        self.assertEqual(result['packageName'], 'com.example.app')
+        self.assertEqual(result['track'], 'production')
+        self.assertEqual(result['versionCode'], '2')
+        self.assertEqual(result['activeVersionCodes'], ['2'])
+        self.assertEqual(result['releaseLifecycleState'], 'RELEASE_LIFECYCLE_STATE_IN_REVIEW')
+        self.assertEqual(self.api.calls, [('GET', 'tracks/production/releases', None, None)])
+        self.assertFalse((self.root / '.vb-transporter').exists())
+
+    def test_readiness_for_unknown_app_reports_console_bootstrap(self):
+        with patch.object(self.api, 'call', return_value=None) as request:
+            result = self.action('readiness')
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['publication']['kind'], 'unknown')
+        self.assertIn('Console bootstrap upload', result['reason'])
+        request.assert_called_once_with('GET', 'tracks/production/releases')
+
+    def test_readiness_can_read_submitted_release_without_a_valid_local_bundle(self):
+        self.api.lifecycle.append({'activeArtifacts': [{'versionCode': 2}],
+                                   'releaseLifecycleState': 'RELEASE_LIFECYCLE_STATE_IN_REVIEW'})
+        self.inspector.side_effect = ValueError('JDK jarsigner is unavailable')
+        result = self.action('readiness')
+        self.assertEqual(result['status'], 'submitted')
+        self.assertIsNone(result['artifactInspection'])
+        self.assertIn('jarsigner', result['invalidInputs'][0])
+        self.assertEqual(result['reviewChecks'][0]['status'], 'invalid')
+        self.assertEqual(self.api.calls, [('GET', 'tracks/production/releases', None, None)])
 
     def test_verify_reports_store_hashes_version_and_track(self):
         self.action('apply')

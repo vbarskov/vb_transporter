@@ -1,20 +1,22 @@
 """App Store Connect adapter for the transporter CLI."""
-from .apple_client import Client, attrs, changed, first, project_file, ref
+from .apple_client import ApiError, Client, attrs, changed, first, project_file, ref
 from .assets import validate_asset
 from .apple_media import Screenshots
 from .apple_purchases import app_commerce, sync_purchases, validate_commerce, validate_purchase
-from .apple_release import PLATFORMS, delivery_status, find_build, submit, upload
+from .apple_release import PLATFORMS, delivery_status, find_build, review_submission, submit, upload
 
 INFO = {"name": "name", "subtitle": "subtitle", "privacyUrl": "privacyPolicyUrl",
         "privacyChoicesUrl": "privacyChoicesUrl"}
 VERSION = {"description": "description", "keywords": "keywords", "promotionalText": "promotionalText",
            "marketingUrl": "marketingUrl", "supportUrl": "supportUrl", "whatsNew": "whatsNew"}
-CONTACT = ("contactFirstName", "contactLastName", "contactEmail", "contactPhone", "demoAccountName",
-           "demoAccountPassword", "demoAccountRequired")
+CONTACT = ("contactFirstName", "contactLastName", "contactEmail", "contactPhone")
+DEMO_ACCOUNT = ("demoAccountName", "demoAccountPassword")
 CATEGORIES = ("primaryCategory", "secondaryCategory", "primarySubcategoryOne", "primarySubcategoryTwo",
               "secondarySubcategoryOne", "secondarySubcategoryTwo")
 EDITABLE = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY"}
 IN_REVIEW = {"WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE", "READY_FOR_DISTRIBUTION"}
+FIRST_IAP_PATH = ("Add the app version for review, then go to Monetization > In-App Purchases, click Edit and "
+                  "Add for Review to add the first purchases to the same draft submission.")
 
 
 def values(locale, fields):
@@ -56,9 +58,12 @@ def sync_row(api, path, kind, row, desired, create_attrs, relationships, write, 
     return None
 
 
-def plan(cfg, root):
+def plan(cfg, root, media_checks=None):
     gaps = []
     invalid = []
+    asset_issues = []
+    invalid_groups = set()
+    invalid_review_images = set()
     locales = cfg.get("locales", {})
     purchases = cfg.get("purchases", [])
     try:
@@ -68,31 +73,39 @@ def plan(cfg, root):
     for label in ("bundleId", "version"):
         if not cfg.get(label):
             gaps.append("Set apple." + label)
-    checked_assets = set()
+    checked_assets = {}
 
     def check_image(path, group):
-        if (path, group) in checked_assets:
-            return
-        checked_assets.add((path, group))
-        try:
-            file = project_file(root, path)
-            invalid.extend(f"{path}: {issue}" for issue in validate_asset(file, "apple", group))
-        except ValueError as exc:
-            invalid.append(str(exc))
+        key = (path, group)
+        if key not in checked_assets:
+            try:
+                file = project_file(root, path)
+                issues = [f"{path}: {issue}" for issue in validate_asset(file, "apple", group)]
+            except ValueError as exc:
+                issues = [str(exc)]
+            asset_issues.extend(issues)
+            checked_assets[key] = not issues
+        return checked_assets[key]
 
-    for data in locales.values():
+    for locale, data in locales.items():
         for group, paths in data.get("screenshots", {}).items():
             if len(paths) > 10 or len(set(paths)) != len(paths):
-                invalid.append(f"{group}: provide up to ten distinct screenshot paths.")
+                asset_issues.append(f"{group}: provide up to ten distinct screenshot paths.")
+                invalid_groups.add((locale, group))
             for path in paths:
-                check_image(path, group)
+                if not check_image(path, group):
+                    invalid_groups.add((locale, group))
     for purchase in purchases:
         try:
             validate_purchase(purchase)
         except ValueError as exc:
             invalid.append(str(exc))
-        if purchase.get("reviewScreenshot"):
-            check_image(purchase["reviewScreenshot"], "reviewScreenshot")
+        if purchase.get("reviewScreenshot") and not check_image(purchase["reviewScreenshot"], "reviewScreenshot"):
+            invalid_review_images.add(purchase.get("productId"))
+    if media_checks is None:
+        invalid.extend(asset_issues)
+    else:
+        media_checks.update(issues=asset_issues, groups=invalid_groups, purchases=invalid_review_images)
     return {"status": "planned", "platform": cfg["platform"], "bundleId": cfg.get("bundleId"), "version": cfg.get("version"),
             "locales": {k: {"fields": sorted(values(v, {**INFO, **VERSION})),
                             "screenshots": {s: len(p) for s, p in v.get("screenshots", {}).items()}}
@@ -163,21 +176,90 @@ def sync_listings(api, app_id, cfg, version, write, media, gaps):
                      gaps, locale + " app information")
 
 
-def sync_review(api, version, cfg, credentials, write, gaps):
-    desired = {k: credentials["reviewContact"][k] for k in CONTACT
+def sync_review(api, version, cfg, credentials, write, gaps, for_review=False):
+    contact_fields = CONTACT + DEMO_ACCOUNT + ("demoAccountRequired",)
+    desired = {k: credentials["reviewContact"][k] for k in contact_fields
                if credentials.get("reviewContact", {}).get(k) not in (None, "")}
     if cfg.get("reviewNotes"):
         desired["notes"] = cfg["reviewNotes"]
-    if desired:
-        row = api.get("/v1/appStoreVersions/" + version["id"] + "/appStoreReviewDetail", optional=True)
-        sync_row(api, "/v1/appStoreReviewDetails", "appStoreReviewDetails", row, desired, {},
-                 {"appStoreVersion": ref("appStoreVersions", version["id"])}, write, gaps, "App review details")
+    missing_contact_fields = None
+    if desired or for_review:
+        try:
+            row = api.get("/v1/appStoreVersions/" + version["id"] + "/appStoreReviewDetail", optional=True)
+        except ApiError as exc:
+            if exc.status != 403 or not for_review:
+                raise
+        else:
+            if desired:
+                sync_row(api, "/v1/appStoreReviewDetails", "appStoreReviewDetails", row, desired, {},
+                         {"appStoreVersion": ref("appStoreVersions", version["id"])}, write, gaps, "App review details")
+            if for_review:
+                contact = attrs(row) if row else {}
+                required = CONTACT + DEMO_ACCOUNT if contact.get("demoAccountRequired") else CONTACT
+                missing_contact_fields = [field for field in required if not str(contact.get(field) or "").strip()]
     if cfg.get("copyright"):
         delta = changed(version, {"copyright": cfg["copyright"]})
         if delta and write:
             api.update("/v1/appStoreVersions", version, delta)
         elif delta:
             gaps.append("Apple version copyright differs.")
+    return missing_contact_fields
+
+
+def readiness(api, cfg, version, build, details, gaps, territory_count, missing_contact_fields, media_issues):
+    base = "https://appstoreconnect.apple.com/apps/" + details["appId"] + "/distribution"
+    links = {"version": base + "/ios/version/inflight" if cfg["platform"] == "IOS" else base,
+             "appPrivacy": base + "/privacy", "availability": base + "/pricing",
+             "purchases": base + "/iaps", "appReview": base + "/reviewsubmissions"}
+    unconfirmed = []
+
+    def requires_console(check, message, link):
+        unconfirmed.append({"check": check, "message": message, "url": links[link]})
+
+    requires_console("appPrivacy", "Verify that the app's data-collection answers are published in App Privacy.", "appPrivacy")
+    if territory_count is None:
+        requires_console("availability", "The key cannot read availability. Verify the app's countries and regions.", "availability")
+    if media_issues:
+        requires_console("localMedia", "Some local screenshots could not be compared. Check their placements and order in App Store Connect.", "version")
+        details["localMediaIssues"] = media_issues
+    details.update({"version": cfg["version"], "platform": cfg["platform"], "buildNumber": cfg.get("buildNumber"),
+                    "availableTerritoryCount": territory_count, "consoleLinks": links, "unconfirmed": unconfirmed})
+    if version:
+        version_id = version["id"]
+        details["releaseType"] = attrs(version).get("releaseType")
+        if details["releaseType"] != "MANUAL":
+            gaps.append("Select manual release on the App Store version page.")
+        if missing_contact_fields is None:
+            requires_console("reviewContact", "The key cannot read review contacts. Verify App Review Information on the version page.", "version")
+        elif missing_contact_fields:
+            gaps.append("Complete App Review Information on the version page. Missing fields: " + ", ".join(missing_contact_fields) + ".")
+        try:
+            attached = api.get("/v1/appStoreVersions/" + version_id + "/build", optional=True)
+        except ApiError as exc:
+            if exc.status != 403:
+                raise
+            requires_console("attachedBuild", "The key cannot read the attached build. Verify the build on the version page.", "version")
+        else:
+            details["attachedBuildId"] = attached and attached["id"]
+            if not attached:
+                gaps.append("Attach the exact uploaded build to the App Store version.")
+            elif build and attached["id"] != build["id"]:
+                gaps.append("A different build is attached to the App Store version. Select the manifest build before submitting.")
+        try:
+            submission = review_submission(api, details["appId"], cfg["platform"], version_id, details.get("purchases", {}))
+        except ApiError as exc:
+            if exc.status != 403:
+                raise
+            requires_console("reviewSubmission", "The key cannot read the review submission. Verify its items in App Review.", "appReview")
+        else:
+            details["reviewSubmission"] = submission
+            if submission and not submission["itemsMatch"]:
+                gaps.append("The review submission items differ from the manifest. Check the version and purchases in App Review.")
+            elif not submission and details["versionState"] in IN_REVIEW:
+                requires_console("reviewSubmission", "Apple returned no submission for this version. Verify its items in App Review.", "appReview")
+    if details.get("firstPurchaseTypes"):
+        requires_console("firstPurchases", FIRST_IAP_PATH, "purchases")
+    return {"status": "partial" if gaps or unconfirmed else "verified", **details, "gaps": gaps}
 
 
 def execute(action, manifest, root, credentials):
@@ -188,7 +270,7 @@ def execute(action, manifest, root, credentials):
         raise ValueError("Unsupported Apple platform.")
     if action == "plan":
         return plan(cfg, root)
-    if action not in {"connect", "apply", "verify", "upload", "submit"}:
+    if action not in {"connect", "apply", "verify", "readiness", "upload", "submit"}:
         raise ValueError(f"Unsupported Apple action {action}")
     api = Client(credentials)
     app = app_for(api, cfg)
@@ -200,29 +282,40 @@ def execute(action, manifest, root, credentials):
         raise ValueError("Configure the target Apple marketing version.")
     if action == "upload":
         return upload(api, app_id, cfg, root, credentials)
-    # Fail early on unreadable inputs, before any draft writes.
-    offline = plan(cfg, root)
+    for_review = action == "readiness"
+    media_checks = {} if for_review else None
+    offline = plan(cfg, root, media_checks)
     if offline["invalidInputs"]:
         return {"status": "blocked", "gaps": offline["invalidInputs"], "appId": app_id}
+    if media_checks and media_checks["issues"]:
+        cfg["locales"] = {locale: {**spec, "screenshots": {group: paths
+                          for group, paths in spec.get("screenshots", {}).items()
+                          if (locale, group) not in media_checks["groups"]}}
+                          for locale, spec in cfg.get("locales", {}).items()}
+        cfg["purchases"] = [{key: value for key, value in spec.items()
+                            if key != "reviewScreenshot" or spec["productId"] not in media_checks["purchases"]}
+                            for spec in cfg.get("purchases", [])]
     gaps = []
-    app_commerce(api, app_id, cfg, gaps)
+    territory_count = app_commerce(api, app_id, cfg, gaps, for_review)
     version = select_version(api, cfg, app_id, action == "apply", gaps)
     state = (attrs(version).get("appVersionState") or attrs(version).get("appStoreState")) if version else None
     write = action == "apply"
     media = Screenshots(api, root, app_id, write and state in EDITABLE, gaps)
+    missing_contact_fields = None
     if version:
         sync_listings(api, app_id, cfg, version, media.write, media, gaps)
-        sync_review(api, version, cfg, credentials, media.write, gaps)
+        missing_contact_fields = sync_review(api, version, cfg, credentials, media.write, gaps, for_review)
     purchase_media = Screenshots(api, root, app_id, write, gaps)
-    pending, approved, purchase_states = sync_purchases(api, app_id, cfg.get("purchases", []), purchase_media,
-                                                       write, gaps, sync_row)
+    pending, first_purchase_types, purchase_states = sync_purchases(api, app_id, cfg.get("purchases", []),
+                                                                   purchase_media, write, gaps, sync_row)
     details = {"appId": app_id, "versionId": version and version["id"], "versionState": state}
     if purchase_states:
         details["purchases"] = purchase_states
-        if pending and not approved:
-            details["reviewPath"] = "Select the first purchases on the app version and submit them together in App Store Connect."
+    if first_purchase_types:
+        details["firstPurchaseTypes"] = first_purchase_types
+        details["reviewPath"] = FIRST_IAP_PATH
     build = None
-    if action in {"verify", "submit"} and cfg.get("buildNumber"):
+    if action in {"verify", "readiness", "submit"} and cfg.get("buildNumber"):
         build = find_build(api, app_id, cfg)
         details["buildId"] = build and build["id"]
         details["processingState"] = build and attrs(build).get("processingState")
@@ -230,13 +323,16 @@ def execute(action, manifest, root, credentials):
             if not build:
                 details.update(delivery_status(api, app_id, cfg))
             gaps.append("The exact Apple build has not completed processing successfully in TestFlight.")
-    if action == "submit":
+    if action in {"readiness", "submit"}:
         if not cfg.get("buildNumber"):
             gaps.append("Set apple.buildNumber to the exact CFBundleVersion for App Review.")
         if build and (attrs(build).get("expired") or attrs(build).get("buildAudienceType") == "INTERNAL_ONLY"):
             gaps.append("The selected build is expired or internal-only. Upload an App Store-eligible build.")
-        if pending and not approved:
-            gaps.append("First IAP submission: select the purchases on the app version page and submit them together in App Store Connect.")
+    if for_review:
+        return readiness(api, cfg, version, build, details, gaps, territory_count, missing_contact_fields, media_checks["issues"])
+    if action == "submit":
+        if first_purchase_types:
+            gaps.append("First IAP submission must be completed in App Store Connect. " + FIRST_IAP_PATH)
         if gaps or not version or not build:
             return {"status": "blocked", **details, "gaps": gaps}
         if state in IN_REVIEW:

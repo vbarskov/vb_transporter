@@ -45,6 +45,31 @@ class WorkflowTests(unittest.TestCase):
             self.command('plan', '--manifest', str(self.path), '--store', 'google')
         self.assertEqual(calls, [('google', 'plan')])
 
+    def test_verify_for_review_uses_readiness_for_only_the_selected_store(self):
+        with patch('transporter.cli.credentials_for', return_value={}), \
+                patch('transporter.cli.adapter', return_value={'status': 'verified'}) as adapter:
+            self.command('verify', '--for-review', '--manifest', str(self.path), '--store', 'apple')
+        adapter.assert_called_once_with('apple', 'readiness', self.manifest, self.project.resolve(), {})
+
+    def test_normal_verify_still_compares_manifest(self):
+        with patch('transporter.cli.credentials_for', return_value={}), \
+                patch('transporter.cli.adapter', return_value={'status': 'verified'}) as adapter:
+            self.command('verify', '--manifest', str(self.path), '--store', 'google')
+        adapter.assert_called_once_with('google', 'verify', self.manifest, self.project.resolve(), {})
+
+    def test_review_receipt_saves_report_without_overwriting_an_existing_file(self):
+        receipt = self.project / 'review.json'
+        args = ('verify', '--for-review', '--receipt', str(receipt), '--manifest', str(self.path),
+                '--store', 'apple')
+        result = {'status': 'verified', 'reviewSubmission': {'id': 'example-review', 'state': 'IN_REVIEW'}}
+        with patch('transporter.cli.credentials_for', return_value={}), \
+                patch('transporter.cli.adapter', return_value=result):
+            report = self.command(*args)
+            self.assertEqual(json.loads(receipt.read_text()), report)
+            with self.assertRaises(FileExistsError):
+                self.command(*args)
+        self.assertEqual(json.loads(receipt.read_text()), report)
+
     def test_reject_secret_in_manifest_without_echo(self):
         self.manifest['platforms']['apple']['access_token'] = 'secret-sentinel'
         self.path.write_text(json.dumps(self.manifest))

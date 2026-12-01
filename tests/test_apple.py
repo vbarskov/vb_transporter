@@ -1,12 +1,15 @@
+import io
+import json
 import plistlib
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from zipfile import ZipFile
 
 from transporter import apple
-from transporter.apple_client import ref
+from transporter.apple_client import ApiError, Client, ref
 from transporter.apple_media import Screenshots, digest
 from transporter.apple_release import submit
 
@@ -80,6 +83,99 @@ class AppleTests(unittest.TestCase):
             self.assertTrue(result["gaps"])
             api.create.assert_not_called()
             api.update.assert_not_called()
+
+    def test_readiness_checks_attached_build_availability_contact_and_exact_submission(self):
+        build = record("builds", "build", version="1", processingState="VALID")
+        territory = record("territoryAvailabilities", "region", available=True)
+        territory["relationships"] = {"territory": ref("territories", "USA")}
+        review = record("reviewSubmissions", "exact", state="READY_FOR_REVIEW")
+        version_item = record("reviewSubmissionItems", "item")
+        version_item["relationships"] = {"appStoreVersion": ref("appStoreVersions", "v")}
+        other_review = record("reviewSubmissions", "other", state="IN_REVIEW")
+        other_review["relationships"] = {"appStoreVersionForReview": ref("appStoreVersions", "other-version")}
+        singles = {"/v1/apps/111": self.app, "/v1/appStoreVersions/v/build": build,
+                   "/v1/apps/111/appAvailabilityV2": record("appAvailabilities", "availability"),
+                   "/v1/appStoreVersions/v/appStoreReviewDetail": record(
+                       "appStoreReviewDetails", "details", contactFirstName="secret first", contactLastName="secret last",
+                       contactEmail="secret@example.org", contactPhone="secret phone", demoAccountRequired=False)}
+        lists = {"/v1/apps/111/appStoreVersions": [self.version],
+                 "/v1/preReleaseVersions": [record("preReleaseVersions", "train")],
+                 "/v1/preReleaseVersions/train/builds": [build],
+                 "/v2/appAvailabilities/availability/territoryAvailabilities": [territory],
+                 "/v1/apps/111/reviewSubmissions": [other_review, review],
+                 "/v1/reviewSubmissions/exact/items": [version_item]}
+        with patch.object(apple, "Client") as factory:
+            api = factory.return_value
+            api.list.side_effect = lambda path, params=None: lists[path]
+            api.get.side_effect = lambda path, optional=False: singles[path]
+            result = self.execute("readiness", specification(buildNumber="1"))
+            lists["/v1/appStoreVersions/v/appStoreVersionLocalizations"] = []
+            without_screenshot = self.execute("readiness", specification(buildNumber="1", locales={
+                "en-US": {"screenshots": {"APP_IPHONE_67": ["not-present.png"]}}}))
+            api.create.assert_not_called()
+            api.update.assert_not_called()
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["gaps"], [])
+        self.assertEqual(result["attachedBuildId"], "build")
+        self.assertEqual(result["releaseType"], "MANUAL")
+        self.assertEqual(result["availableTerritoryCount"], 1)
+        self.assertEqual(result["reviewSubmission"], {"id": "exact", "state": "READY_FOR_REVIEW",
+                                                       "versionItemId": "item", "purchaseVersionIds": [],
+                                                       "itemsMatch": True})
+        self.assertEqual([item["check"] for item in result["unconfirmed"]], ["appPrivacy"])
+        self.assertTrue(result["consoleLinks"]["appPrivacy"].endswith("/apps/111/distribution/privacy"))
+        self.assertNotIn("secret", str(result))
+        self.assertEqual(without_screenshot["reviewSubmission"], result["reviewSubmission"])
+        self.assertIn("not-present.png", str(without_screenshot["localMediaIssues"]))
+        self.assertEqual([item["check"] for item in without_screenshot["unconfirmed"]], ["appPrivacy", "localMedia"])
+
+    def test_apple_errors_keep_only_safe_codes_and_explain_app_privacy(self):
+        response = {"errors": [{"code": "STATE_ERROR.ENTITY_STATE_INVALID", "detail": "private detail",
+                                "meta": {"associatedErrors": {"/v1/appDataUsages/private": [
+                                    {"code": "STATE_ERROR.APP_DATA_USAGES_REQUIRED", "title": "private title"},
+                                    {"code": "invalid private value"}]}}}]}
+        client = Client({"keyId": "key", "issuerId": "issuer", "keyPath": "unused"})
+        client.bearer = Mock(return_value="secret bearer")
+        client.opener.open = Mock(side_effect=HTTPError("https://example.com", 409, "conflict", None,
+                                                       io.BytesIO(json.dumps(response).encode())))
+        with self.assertRaises(ApiError) as raised:
+            client.request("GET", "/v1/apps")
+        error = raised.exception
+        self.assertEqual(error.code, "STATE_ERROR.ENTITY_STATE_INVALID")
+        self.assertEqual(error.associated_codes, ("STATE_ERROR.APP_DATA_USAGES_REQUIRED",))
+        self.assertIn("App Privacy", str(error))
+        self.assertIn("publish", str(error))
+        self.assertNotIn("private", str(error))
+        self.assertNotIn("secret", str(error))
+
+    def test_readiness_distinguishes_known_gaps_from_denied_access(self):
+        version = record("appStoreVersions", "v", versionString="1.0", platform="IOS",
+                         appVersionState="PREPARE_FOR_SUBMISSION", releaseType="AFTER_APPROVAL")
+        with patch.object(apple, "Client") as factory:
+            api = factory.return_value
+            api.list.side_effect = lambda path, params=None: [version] if path.endswith("/appStoreVersions") else []
+
+            def read(path, optional=False):
+                if path == "/v1/apps/111":
+                    return self.app
+                if path.endswith("/appAvailabilityV2"):
+                    raise ApiError(403, "FORBIDDEN")
+                if path.endswith("/appStoreReviewDetail"):
+                    return record("appStoreReviewDetails", "details", demoAccountRequired=True, demoAccountName="private")
+                return None
+
+            api.get.side_effect = read
+            result = self.execute("readiness", specification())
+            api.create.assert_not_called()
+            api.update.assert_not_called()
+        self.assertIn("apple.buildNumber", str(result["gaps"]))
+        self.assertIn("Attach the exact uploaded build", str(result["gaps"]))
+        self.assertIn("contactFirstName", str(result["gaps"]))
+        self.assertIn("demoAccountPassword", str(result["gaps"]))
+        self.assertNotIn("demoAccountName", str(result["gaps"]))
+        self.assertNotIn("private", str(result))
+        self.assertIn("manual release", str(result["gaps"]))
+        self.assertEqual([item["check"] for item in result["unconfirmed"]], ["appPrivacy", "availability"])
 
     def test_wrong_signed_package_rejected_before_delivery(self):
         ipa = self.root / "archive.ipa"
@@ -219,7 +315,9 @@ class AppleTests(unittest.TestCase):
         localization = record("inAppPurchaseLocalizations", "loc", locale="en-US", name="One", description="One use")
         build = record("builds", "build", version="1", processingState="VALID")
         rows = {
-            "/v1/apps/111/appStoreVersions": [self.version], "/v1/apps/111/inAppPurchasesV2": [product],
+            "/v1/apps/111/appStoreVersions": [self.version],
+            "/v1/apps/111/inAppPurchasesV2": [product, record("inAppPurchases", "approved-consumable",
+                                                            inAppPurchaseType="CONSUMABLE", state="APPROVED")],
             "/v2/inAppPurchases/iap/versions": [iap_version], "/v1/inAppPurchaseVersions/iv/localizations": [localization],
             "/v1/inAppPurchaseAvailabilities/avail/availableTerritories": [record("territories", "USA")],
             "/v1/preReleaseVersions": [record("preReleaseVersions", "train")],
@@ -239,8 +337,16 @@ class AppleTests(unittest.TestCase):
             result = self.execute("submit", spec)
             self.assertEqual(result["status"], "blocked")
             self.assertIn("First IAP", str(result["gaps"]))
+            self.assertEqual(result["firstPurchaseTypes"], ["NON_CONSUMABLE"])
+            self.assertIn("Monetization", result["reviewPath"])
             api.create.assert_not_called()
             api.update.assert_not_called()
+
+            rows["/v1/apps/111/inAppPurchasesV2"][1]["attributes"]["inAppPurchaseType"] = "NON_CONSUMABLE"
+            with patch.object(apple, "submit", return_value={"status": "submitted"}) as submit_mock:
+                result = self.execute("submit", spec)
+            self.assertEqual(result["status"], "submitted")
+            self.assertEqual(submit_mock.call_args.args[-1], ["iv"])
 
     def test_app_categories_and_commercial_readback(self):
         cfg = specification(primaryCategory="PRODUCTIVITY", price={"baseTerritory": "USA", "customerPrice": "0"},

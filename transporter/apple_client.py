@@ -83,10 +83,37 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def error_code(error):
+    code = error.get("code") if isinstance(error, dict) else None
+    if isinstance(code, str) and re.fullmatch(r"[A-Z0-9_.-]{1,100}", code):
+        return code
+    return None
+
+
+def associated_error_codes(errors, depth=0):
+    if depth >= 5 or not isinstance(errors, list):
+        return
+    for error in errors[:20]:
+        code = error_code(error)
+        if code:
+            yield code
+        meta = error.get("meta") if isinstance(error, dict) else None
+        grouped = meta.get("associatedErrors") if isinstance(meta, dict) else None
+        if isinstance(grouped, dict):
+            for group in grouped.values():
+                yield from associated_error_codes(group, depth + 1)
+
+
 class ApiError(RuntimeError):
-    def __init__(self, status, code):
-        super().__init__(f"App Store Connect HTTP {status} ({code})")
+    def __init__(self, status, code, associated_codes=()):
         self.status = status
+        self.code = code
+        self.associated_codes = associated_codes
+        codes = (code, *associated_codes)
+        message = f"App Store Connect HTTP {status} ({', '.join(codes)})"
+        if "STATE_ERROR.APP_DATA_USAGES_REQUIRED" in codes:
+            message += ". Open the app in App Store Connect and publish the answers under App Privacy before submitting."
+        super().__init__(message)
 
 
 class Client:
@@ -137,13 +164,18 @@ class Client:
             return json.loads(raw) if raw else {}
         except HTTPError as exc:
             code = "REQUEST_FAILED"
+            associated = []
             try:
-                candidate = json.loads(exc.read())["errors"][0]["code"]
-                if re.fullmatch(r"[A-Z0-9_.-]{1,100}", candidate):
-                    code = candidate
-            except (KeyError, IndexError, ValueError, TypeError):
+                errors = json.loads(exc.read(256 * 1024))["errors"]
+                code = error_code(errors[0]) or code
+                for candidate in associated_error_codes(errors):
+                    if candidate != code and candidate not in associated:
+                        associated.append(candidate)
+                    if len(associated) == 12:
+                        break
+            except (KeyError, IndexError, ValueError, TypeError, RecursionError):
                 pass
-            raise ApiError(exc.code, code) from None
+            raise ApiError(exc.code, code, tuple(associated)) from None
         except (OSError, URLError, ValueError):
             raise RuntimeError("App Store Connect network or response error. Recheck the resource before retrying.") from None
 

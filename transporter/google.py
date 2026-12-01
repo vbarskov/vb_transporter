@@ -8,9 +8,10 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from . import google_products
+from .android_artifact import inspect_aab
 from .assets import validate_asset
 from .google_api import PlayClient, PlayError
 
@@ -24,6 +25,10 @@ MANUAL = [
     'Review purchase/base-plan activation, optional offers and existing subscriber price migrations separately.',
 ]
 LIFECYCLE = 'RELEASE_LIFECYCLE_STATE_'
+AD_ID = 'com.google.android.gms.permission.AD_ID'
+FOREGROUND_SERVICE = 'android.permission.FOREGROUND_SERVICE_'
+CONSOLE = 'https://play.google.com/console/'
+PLAY_HELP = 'https://support.google.com/googleplay/android-developer/answer/'
 
 
 def local_file(root, value):
@@ -175,6 +180,108 @@ def version_code(app):
     return str(value)
 
 
+def inspect_artifact(app, root):
+    file = local_file(root, app.get('artifact'))
+    if file.suffix.lower() != '.aab':
+        raise PlayError('Provide a signed .aab as the Google Play artifact.')
+    code = version_code(app)
+    try:
+        return file, inspect_aab(file, app['packageName'], code, app.get('versionName'))
+    except (OSError, ValueError) as error:
+        raise PlayError(f'AAB inspection failed: {error}') from None
+
+
+def https_url(value):
+    if not isinstance(value, str) or re.search(r'\s', value):
+        return False
+    try:
+        url = urlsplit(value)
+        return url.scheme == 'https' and bool(url.hostname) and url.username is None
+    except ValueError:
+        return False
+
+
+def review_checks(app, artifact):
+    if not artifact:
+        return []
+    target = artifact.get('targetSdk')
+    if target is None:
+        return [{'id': 'targetSdk', 'status': 'unconfirmed',
+                 'action': 'Check the target SDK in the AAB manifest to determine applicable App content declarations.'}]
+    permissions = set(artifact.get('permissions', []))
+    checks = []
+    if target >= 33:
+        checks.append({
+            'id': 'advertisingId', 'status': 'unconfirmed',
+            'evidence': {'targetSdk': target, 'permissionDeclared': AD_ID in permissions},
+            'consolePath': 'Policy and programs > App content > Advertising ID',
+            'action': 'Complete the Advertising ID declaration. Check whether the app or any SDK uses the ID.',
+            'helpUrl': PLAY_HELP + '6048248',
+        })
+    if target >= 34:
+        videos = (app.get('review') or {}).get('foregroundServiceVideos') or {}
+        if not isinstance(videos, dict):
+            raise PlayError('Provide foregroundServiceVideos as a map from service types to review video URLs.')
+        for permission in sorted(permissions):
+            if not permission.startswith(FOREGROUND_SERVICE):
+                continue
+            first, *rest = permission.removeprefix(FOREGROUND_SERVICE).lower().split('_')
+            service = first + ''.join(part.title() for part in rest)
+            has_video = https_url(videos.get(service))
+            checks.append({
+                'id': 'foregroundService', 'status': 'unconfirmed' if has_video else 'missingVideo',
+                'evidence': {'targetSdk': target, 'permission': permission, 'serviceType': service,
+                             'videoProvided': has_video},
+                'consolePath': 'Policy and programs > App content > Foreground service permissions',
+                'action': ('Describe the user-facing use of this service and provide a review video showing how to '
+                           'start the feature and how it works. Confirm the declaration in Play Console.'),
+                'manifestField': f'google.review.foregroundServiceVideos.{service}',
+                'helpUrl': PLAY_HELP + '13392821',
+            })
+    alignment = artifact.get('alignment') or {}
+    if target >= 35 and alignment.get('status') in ('incompatible', 'unconfirmed'):
+        checks.append({
+            'id': 'nativePageSize', 'status': alignment['status'],
+            'action': 'Check 16 KB page-size support for the native libraries and the APKs generated from this AAB.',
+            'helpUrl': 'https://developer.android.com/guide/practices/page-sizes',
+        })
+    return checks
+
+
+def publication_checks(app, rows=None):
+    track = app.get('track', 'production')
+    checks = [
+        {'id': 'appContent', 'consolePath': 'Policy and programs > App content',
+         'action': 'Complete applicable app access, privacy policy, Data safety, ads, content rating and target audience declarations.'},
+    ]
+    if track != 'production':
+        return {'kind': 'testingTrack', 'submission': 'console'}, checks
+    if rows is None or not any(row.get('releaseLifecycleState') == LIFECYCLE + 'PUBLISHED' for row in rows):
+        checks.extend([
+            {'id': 'productionAccess', 'consolePath': 'Dashboard > Production',
+             'action': 'Check Production access and complete any testing or account verification Play Console requires.'},
+            {'id': 'productionCountries', 'consolePath': 'Release > Production > Countries / regions',
+             'action': 'Select the countries and regions where the app should be available.'},
+            {'id': 'appPricing', 'consolePath': 'Monetize with Play > App pricing',
+             'action': 'Confirm the app is configured as free or paid and check applicable prices.'},
+            {'id': 'appSigningAndRelease', 'consolePath': 'Release > Production > Releases',
+             'action': 'Confirm Play App Signing and create or verify the production release with the intended AAB.'},
+            {'id': 'firstProductionReview', 'consolePath': 'Publishing overview',
+             'action': 'Check the changes and send the first production release for review from Play Console.',
+             'helpUrl': PLAY_HELP + '9859654'},
+        ])
+        if rows is None:
+            return {'kind': 'unknown', 'submission': 'undetermined'}, checks
+        return {'kind': 'firstProduction', 'submission': 'console'}, checks
+    review = app.get('review') or {}
+    if review.get('managedPublishingConfirmed') is not True or review.get('pendingChangesChecked') is not True:
+        checks.append({'id': 'managedPublishing', 'consolePath': 'Publishing overview',
+                       'action': 'Confirm managed publishing is on and verify that all pending changes belong to this submission.',
+                       'manifestFields': ['google.review.managedPublishingConfirmed', 'google.review.pendingChangesChecked']})
+        return {'kind': 'productionUpdate', 'submission': 'attestationsRequired'}, checks
+    return {'kind': 'productionUpdate', 'submission': 'managedPublishing'}, checks
+
+
 def find_bundle(api, base, code):
     response = api.call('GET', base + '/bundles') or {}
     return next((b for b in response.get('bundles', []) if str(b['versionCode']) == code), None)
@@ -198,11 +305,8 @@ def release_spec(app):
     return new
 
 
-def draft(api, app, base, root):
+def draft(api, app, base, file):
     code = version_code(app)
-    file = local_file(root, app.get('artifact'))
-    if file.suffix.lower() != '.aab':
-        raise PlayError('Provide a signed .aab as the Google Play artifact.')
     expected = digest(file)
     track_path = base + '/tracks/' + quote(app.get('track', 'production'), safe='')
     track = api.call('GET', track_path)
@@ -232,21 +336,28 @@ def draft(api, app, base, root):
     if desired != match:
         api.call('PUT', track_path, body={'track': track['track'],
                                          'releases': [r for r in releases if r is not match] + [desired]})
-    return {'status': 'uploaded', 'scope': 'uncommitted Play edit', 'versionCode': code, 'sha256': expected}
+    return {'status': 'uploaded', 'scope': 'uncommitted Play edit', 'versionCode': code, 'sha256': expected,
+            'packageName': app['packageName'], 'track': track['track'], 'trackReleaseStatus': 'draft'}
 
 
-def summaries(api, track):
+def summaries(api, track, *, allow_missing=False):
     response = api.call('GET', 'tracks/' + quote(track, safe='') + '/releases')
     if response is None:
+        if allow_missing:
+            return None
         raise PlayError('Play app or track is unavailable. Check the package, service-account permissions and Console bootstrap upload.')
     return response.get('releases', [])
 
 
-def lifecycle(rows, code):
+def matching_release(rows, code):
     for row in rows:
         if any(str(a.get('versionCode')) == code for a in row.get('activeArtifacts', [])):
-            return row.get('releaseLifecycleState')
+            return row
     return None
+
+
+def lifecycle(rows, code):
+    return (matching_release(rows, code) or {}).get('releaseLifecycleState')
 
 
 def receipt(state):
@@ -303,43 +414,86 @@ def promote(api, app, base, pointer, state, artifact_sha):
 
 def submit_guard(app):
     review = app.get('review') or {}
-    if app.get('track', 'production') != 'production':
-        raise PlayError('Automated review with a manual publication hold is supported on the production track.')
     if review.get('managedPublishingConfirmed') is not True or review.get('pendingChangesChecked') is not True:
         raise PlayError('In Publishing overview, confirm managed publishing is ON and all pending changes belong to this submission. Record both attestations in google.review.')
     if not app.get('artifact'):
         raise PlayError('Provide the signed AAB and stage it using upload before submit.')
+    version_code(app)
 
 
-def do_online(action, app, root, api, images):
+def readiness(api, app, artifact, artifact_error):
+    track = app.get('track', 'production')
+    code = version_code(app) if app.get('versionCode') is not None else None
+    checks = review_checks(app, artifact)
+    if artifact_error:
+        checks.append({'id': 'artifact', 'status': 'invalid', 'reason': artifact_error,
+                       'action': 'Check the signed AAB and rerun plan to validate the local artifact.'})
+    elif not artifact:
+        checks.append({'id': 'artifact', 'status': 'missing',
+                       'action': 'Configure the signed AAB in google.artifact to check the local package and permissions.'})
+    rows = summaries(api, track, allow_missing=True)
+    release = matching_release(rows or [], code)
+    current = release.get('releaseLifecycleState') if release else None
+    publication, console_checks = publication_checks(app, rows)
+    active_codes = [str(a['versionCode']) for a in (release or {}).get('activeArtifacts', [])
+                    if a.get('versionCode') is not None]
+    result = dict(receipt(current), packageName=app['packageName'], track=track, versionCode=code,
+                  scope='read-only Google Play release lifecycle', publication=publication,
+                  activeVersionCodes=active_codes, artifact=app.get('artifact'), artifactInspection=artifact,
+                  reviewChecks=checks, consoleUrl=CONSOLE, consoleChecks=console_checks)
+    if artifact_error:
+        result['invalidInputs'] = [artifact_error]
+    if rows is None:
+        result.update(status='blocked',
+                      reason='Play app or track is unavailable. Check the package, service-account permissions and Console bootstrap upload.')
+    return result
+
+
+def do_online(action, app, root, api, images, artifact_file=None):
     track = app.get('track', 'production')
     package = app['packageName']
     if action == 'connect':
         summaries(api, track)
         return {'status': 'connected', 'packageName': package, 'track': track, 'scope': 'read access to the specified Play track'}
+    code = str(app.get('versionCode', ''))
+    identity = {'packageName': package, 'track': track, 'versionCode': code}
+    first_release = None
+    if action == 'submit':
+        if track != 'production':
+            raise PlayError('Automated review with a manual publication hold is supported on the production track.')
+        rows = summaries(api, track)
+        current = lifecycle(rows, code)
+        publication, console_checks = publication_checks(app, rows)
+        if publication['kind'] == 'firstProduction':
+            first_release = dict(identity, status='blocked', releaseLifecycleState=current, publication=publication,
+                                 consoleUrl=CONSOLE, consoleChecks=console_checks,
+                                 reason='First publication cannot use a managed-publishing hold. Complete this release in Play Console.')
+            if not current or current == LIFECYCLE + 'DRAFT' or not app.get('artifact'):
+                return first_release
+        else:
+            submit_guard(app)
     with state_file(root, package) as (pointer, state):
         fingerprint = intent(app, images)
-        code = str(app.get('versionCode', ''))
         if action == 'submit':
-            submit_guard(app)
+            owns_attempt = (state.get('actor') == api.actor and state.get('intent') == fingerprint
+                            and state.get('commitAttempted'))
+            if first_release and not owns_attempt:
+                return first_release
             artifact_sha = digest(local_file(root, app['artifact']))
-            rows = summaries(api, track)
-            current = lifecycle(rows, code)
             if current and current != LIFECYCLE + 'DRAFT':
-                if (state.get('actor') == api.actor and state.get('intent') == fingerprint
-                        and state.get('artifactSha256') == artifact_sha and state.get('commitAttempted')):
-                    return receipt(current)
-                return {'status': 'blocked', 'releaseLifecycleState': current,
-                        'reason': 'This version already has a release with no matching local submission receipt.'}
+                if owns_attempt and state.get('artifactSha256') == artifact_sha:
+                    return dict(receipt(current), **identity)
+                if first_release:
+                    return first_release
+                return dict(identity, status='blocked', releaseLifecycleState=current,
+                            reason='This version already has a release with no matching local submission receipt.')
             if state.get('committed') and state.get('intent') == fingerprint:
-                return dict(receipt(current), committed=True)
-            if not any(r.get('releaseLifecycleState') == LIFECYCLE + 'PUBLISHED' for r in rows):
-                raise PlayError('First publication cannot use a managed-publishing hold. Complete this release in Play Console.')
+                return dict(receipt(current), committed=True, **identity)
         eid, transient = edit_for(api, action, pointer, state, fingerprint)
         base = 'edits/' + quote(eid, safe='')
         try:
             if action == 'upload':
-                result = draft(api, app, base, root)
+                result = draft(api, app, base, artifact_file)
             else:
                 write = action == 'apply'
                 checked = {'listingFields': {}, 'images': {}, 'products': {}}
@@ -349,6 +503,7 @@ def do_online(action, app, root, api, images):
                           'products': products, 'scope': 'committed snapshot' if transient else 'uncommitted Play edit',
                           'productScope': 'Google Play monetization catalogue', 'manualChecks': MANUAL}
                 if not write:
+                    result.update(identity)
                     result['checked'] = checked
                     mismatch = listing + products + verify_release(api, app, base, root, checked)
                     if mismatch:
@@ -367,7 +522,7 @@ def do_online(action, app, root, api, images):
                         current = lifecycle(summaries(api, track), code)
                     except PlayError:
                         current = None
-                    return dict(receipt(current), committed=True, versionCode=code)
+                    return dict(receipt(current), committed=True, **identity)
                 if action == 'verify' and app.get('versionCode'):
                     result['releaseLifecycleState'] = lifecycle(summaries(api, track), code)
             if not transient:
@@ -383,14 +538,31 @@ def execute(action, manifest, root, credentials):
     gaps = []
     package = app.get('packageName')
     try:
-        if not isinstance(package, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+', package):
+        valid_package = isinstance(package, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+', package)
+        if not valid_package:
             gaps.append('Provide a valid Google Play packageName.')
             if action != 'plan':
                 raise PlayError(gaps[0])
-        if action not in ('plan', 'connect', 'apply', 'upload', 'verify', 'submit'):
+        if action not in ('plan', 'connect', 'apply', 'upload', 'verify', 'readiness', 'submit'):
             raise PlayError('Unknown Google Play operation.')
         if action == 'connect':
             return do_online(action, app, root, PlayClient(credentials, app['packageName']), {})
+        artifact_file = None
+        artifact = None
+        artifact_error = None
+        invalid_inputs = []
+        if action == 'upload' or (action in ('plan', 'readiness') and app.get('artifact') and valid_package):
+            try:
+                artifact_file, artifact = inspect_artifact(app, root)
+            except PlayError as error:
+                if action == 'upload':
+                    raise
+                artifact_error = str(error)
+                if action == 'plan':
+                    invalid_inputs.append(artifact_error)
+                    gaps.append(artifact_error)
+        if action == 'readiness':
+            return readiness(PlayClient(credentials, package), app, artifact, artifact_error)
         try:
             images = inventory(app, root)
         except PlayError as error:
@@ -411,11 +583,18 @@ def execute(action, manifest, root, credentials):
                     raise
                 gaps.append(str(error))
         if action == 'plan':
-            return {'status': 'planned', 'packageName': package, 'track': app.get('track', 'production'), 'gaps': gaps,
+            publication, console_checks = publication_checks(app)
+            return {'status': 'blocked' if invalid_inputs else 'planned', 'packageName': package,
+                    'track': app.get('track', 'production'), 'gaps': gaps, 'invalidInputs': invalid_inputs,
                     'locales': {lang: list(text_fields(listing, TEXT)) for lang, listing in app.get('locales', {}).items()},
                     'images': {'/'.join(key): [h for _, h in files] for key, files in images.items()},
                     'productIds': sorted(ids), 'details': list(details(app)), 'artifact': app.get('artifact'),
+                    'artifactInspection': artifact, 'reviewChecks': review_checks(app, artifact),
+                    'publication': publication, 'consoleUrl': CONSOLE, 'consoleChecks': console_checks,
                     'scope': 'offline local inventory', 'manualChecks': MANUAL}
-        return do_online(action, app, root, PlayClient(credentials, app['packageName']), images)
+        result = do_online(action, app, root, PlayClient(credentials, package), images, artifact_file)
+        if action == 'upload':
+            result['artifactInspection'] = artifact
+        return result
     except PlayError as error:
         return {'status': 'blocked', 'reason': str(error)}
