@@ -9,7 +9,16 @@ from urllib.parse import quote
 
 
 class PlayError(RuntimeError):
-    pass
+    def __init__(self, message, *, status_code=None, api_message=None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.api_message = api_message
+
+
+def upload_content_type(file):
+    if file.suffix.lower() == '.aab':
+        return 'application/octet-stream'
+    return mimetypes.guess_type(str(file))[0] or 'application/octet-stream'
 
 
 class PlayClient:
@@ -40,7 +49,7 @@ class PlayClient:
         headers = {}
         if media:
             params = dict(params or {}, uploadType='media')
-            headers['Content-Type'] = mimetypes.guess_type(str(media))[0] or 'application/octet-stream'
+            headers['Content-Type'] = upload_content_type(media)
         try:
             with (media.open('rb') if media else nullcontext(None)) as data:
                 response = self.session.request(method, url, json=body, data=data, params=params, headers=headers,
@@ -51,14 +60,17 @@ class PlayClient:
             return None
         if not 200 <= response.status_code < 300:
             reason = ''
+            api_message = None
             try:
                 error = response.json()['error']
+                api_message = error.get('message')
                 reasons = error.get('errors', []) + error.get('details', [])
                 codes = [item.get('reason', '') for item in reasons]
                 reason = ', '.join(x for x in codes if re.fullmatch(r'[a-zA-Z][a-zA-Z_0-9]{0,80}', x))
             except (ValueError, KeyError, AttributeError, TypeError):
                 pass
-            raise PlayError(f'Google Play {method} {path} returned HTTP {response.status_code} ({reason or "API error"}).')
+            raise PlayError(f'Google Play {method} {path} returned HTTP {response.status_code} ({reason or "API error"}).',
+                            status_code=response.status_code, api_message=api_message)
         if not response.content:
             return {}
         try:

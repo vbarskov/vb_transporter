@@ -4,6 +4,7 @@ import plistlib
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -55,16 +56,21 @@ def inspect_ipa(archive, config):
         raise ValueError("IPA platform does not match the manifest.")
 
 
-def upload(api, app_id, config, root, credentials):
+def release_artifact(config, root):
     if not config.get("artifact") or not config.get("buildNumber"):
         raise ValueError("Apple upload requires an existing signed artifact and its exact buildNumber.")
     artifact = project_file(root, config["artifact"])
-    platform = config["platform"]
-    if platform == "MAC_OS":
+    if config["platform"] == "MAC_OS":
         if artifact.suffix.lower() != ".pkg":
             raise ValueError("Apple macOS upload expects a signed .pkg.")
     else:
         inspect_ipa(artifact, config)
+    return artifact
+
+
+def upload(api, app_id, config, root, credentials):
+    artifact = release_artifact(config, root)
+    platform = config["platform"]
     build = find_build(api, app_id, config)
     if build:
         state = attrs(build).get("processingState")
@@ -97,6 +103,34 @@ def upload(api, app_id, config, root, credentials):
         raise RuntimeError(f"altool returned {run.returncode}. Check the package signature, key permissions and TestFlight delivery activity.")
     return {"status": "uploaded", "processingState": "awaiting read-back", "buildNumber": str(config["buildNumber"]),
             "gaps": ["Run verify to check the processed build."]}
+
+
+def wait_for_build(api, app_id, config, build):
+    for delay in (0, 3, 6, 12, 24):
+        if build and attrs(build).get("processingState") not in (None, "PROCESSING"):
+            break
+        if delay:
+            time.sleep(delay)
+        build = find_build(api, app_id, config)
+    return build
+
+
+def save_manual_version(api, version, build):
+    base = "/v1/appStoreVersions"
+    path = base + "/" + version["id"]
+    attached = api.get(path + "/build", optional=True)
+    if attached and (not build or attached["id"] != build["id"]):
+        raise ValueError("A different build is already attached. Select the intended build on the version page.")
+    changes = {} if attrs(version).get("releaseType") == "MANUAL" else {"releaseType": "MANUAL"}
+    relationships = {"build": ref("builds", build["id"])} if build and not attached else None
+    if changes or relationships:
+        api.update(base, version, changes, relationships)
+    confirmed = api.get(path)
+    attached = api.get(path + "/build", optional=True)
+    if (attrs(confirmed).get("releaseType") != "MANUAL"
+            or (attached and attached["id"]) != (build and build["id"])):
+        raise RuntimeError("Apple has not confirmed the selected build and manual release.")
+    return confirmed, attached
 
 
 def review_submission(api, app_id, platform, version_id, purchases):
@@ -145,17 +179,7 @@ def submit(api, app, config, version, build, purchases):
         return known
 
     present = read_items(draft) if draft else set()
-    attached = api.get("/v1/appStoreVersions/" + version["id"] + "/build", optional=True)
-    if attached and attached["id"] != build["id"]:
-        raise ValueError("A different build is already attached. Confirm the intended build on the version page before submitting.")
-    changes = {} if attrs(version).get("releaseType") == "MANUAL" else {"releaseType": "MANUAL"}
-    relationships = None if attached else {"build": ref("builds", build["id"])}
-    if changes or relationships:
-        api.update("/v1/appStoreVersions", version, changes, relationships)
-    confirmed = api.get("/v1/appStoreVersions/" + version["id"])
-    attached = api.get("/v1/appStoreVersions/" + version["id"] + "/build", optional=True)
-    if attrs(confirmed).get("releaseType") != "MANUAL" or not attached or attached["id"] != build["id"]:
-        raise RuntimeError("Apple has not confirmed the selected build and manual release.")
+    save_manual_version(api, version, build)
     if not draft:
         draft = api.create(base, "reviewSubmissions", {"platform": config["platform"]}, {"app": ref("apps", app_id)})
     for k, identifier in sorted(expected - present):

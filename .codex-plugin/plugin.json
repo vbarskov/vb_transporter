@@ -1,6 +1,6 @@
 {
   "name": "vb-transporter",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "description": "Подготовка, загрузка и проверка релизов мобильных приложений в App Store Connect и Google Play из репозитория продукта.",
   "author": {
     "name": "VB"
@@ -16,7 +16,7 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Подготовь дистрибуцию этого приложения в App Store и Google Play",
+      "Сделай сборку и сохрани черновик рабочей версии",
       "Проверь, какие материалы уже загружены в магазины"
     ],
     "composerIcon": "./assets/vb-transporter.png",

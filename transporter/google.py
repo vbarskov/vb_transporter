@@ -29,6 +29,8 @@ AD_ID = 'com.google.android.gms.permission.AD_ID'
 FOREGROUND_SERVICE = 'android.permission.FOREGROUND_SERVICE_'
 CONSOLE = 'https://play.google.com/console/'
 PLAY_HELP = 'https://support.google.com/googleplay/android-developer/answer/'
+AUTOMATIC_REVIEW_REQUIRED = ('Changes are sent for review automatically. '
+                             'The query parameter changesNotSentForReview must not be set.')
 
 
 def local_file(root, value):
@@ -115,11 +117,15 @@ def edit_for(api, action, pointer, state, fingerprint):
     current = state.get('id')
     if current and state.get('actor') != api.actor:
         raise PlayError('The staged edit belongs to another service account. Use its credentials or a separate release workspace.')
+    expires = state.get('expiryTimeSeconds')
+    if current and state.get('draftBundle'):
+        if (not expires or int(expires) > time.time()) and api.call('GET', 'edits/' + quote(current, safe='')) is not None:
+            raise PlayError('Use draft to finish the open release-only Play edit before starting another operation.')
+        current = None
     if current and state.get('intent') != fingerprint:
         if action not in ('apply', 'upload'):
             raise PlayError('The manifest or local assets changed. Stage the current manifest with apply and upload.')
         current = None
-    expires = state.get('expiryTimeSeconds')
     if current and (not expires or int(expires) > time.time()) and api.call('GET', 'edits/' + quote(current, safe='')) is not None:
         return current, False
     if action == 'submit':
@@ -288,11 +294,24 @@ def find_bundle(api, base, code):
 
 
 def release_notes(app):
-    notes = dict(app.get('releaseNotes') or {})
-    for lang, listing in app.get('locales', {}).items():
+    configured = app.get('releaseNotes')
+    if configured is not None and not isinstance(configured, dict):
+        raise PlayError('Provide Google Play releaseNotes as a map from locales to text.')
+    notes = dict(configured or {})
+    locales = app.get('locales')
+    if locales is not None and not isinstance(locales, dict):
+        raise PlayError('Provide Google Play locales as a map from locale names to records.')
+    for lang, listing in (locales or {}).items():
+        if not isinstance(listing, dict):
+            raise PlayError(f'{lang}: provide a locale record for Google Play release notes.')
         if listing.get('releaseNotes') is not None:
             notes[lang] = listing['releaseNotes']
-    return [{'language': lang, 'text': t} for lang, t in sorted(notes.items()) if t is not None]
+    for lang, value in notes.items():
+        if not isinstance(lang, str) or not lang.strip():
+            raise PlayError('Provide a nonempty locale name for each Google Play release note.')
+        if value is not None and (not isinstance(value, str) or len(value) > 500):
+            raise PlayError(f'{lang}: Google Play release notes must be text with at most 500 characters.')
+    return [{'language': lang, 'text': value} for lang, value in sorted(notes.items()) if value is not None]
 
 
 def release_spec(app):
@@ -305,9 +324,8 @@ def release_spec(app):
     return new
 
 
-def draft(api, app, base, file):
-    code = version_code(app)
-    expected = digest(file)
+def stage_release(api, app, base, file, expected, wanted):
+    code = wanted['versionCodes'][0]
     track_path = base + '/tracks/' + quote(app.get('track', 'production'), safe='')
     track = api.call('GET', track_path)
     if track is None:
@@ -315,29 +333,142 @@ def draft(api, app, base, file):
     releases = track.get('releases', [])
     match = None
     for existing in releases:
-        if code in existing.get('versionCodes', []):
-            if existing['status'] != 'draft' or existing['versionCodes'] != [code]:
+        codes = [str(c) for c in existing.get('versionCodes', [])]
+        notes_only = not codes and wanted.get('name') and existing.get('name') == wanted['name']
+        if code in codes or notes_only:
+            if existing['status'] != 'draft' or codes not in ([], [code]) or match is not None:
                 raise PlayError('The versionCode already belongs to another release configuration.')
             match = existing
         elif existing.get('status') == 'draft':
             raise PlayError('The track contains another draft. Resolve it in Play Console before staging.')
     remote = find_bundle(api, base, code)
-    if remote is None:
+    uploaded = remote is None
+    if uploaded:
         remote = api.call('POST', base + '/bundles', media=file)
     if str(remote.get('versionCode')) != code or remote.get('sha256', '').lower() != expected:
         raise PlayError('Uploaded bundle versionCode or SHA-256 differs from the manifest and local artifact.')
     desired = dict(match or {})
-    wanted = release_spec(app)
     if 'releaseNotes' in wanted and match:
         old_notes = {n['language']: n for n in match.get('releaseNotes', [])}
         old_notes.update({n['language']: n for n in wanted['releaseNotes']})
         wanted['releaseNotes'] = list(old_notes.values())
     desired.update(wanted)
+    planned = track
     if desired != match:
-        api.call('PUT', track_path, body={'track': track['track'],
-                                         'releases': [r for r in releases if r is not match] + [desired]})
-    return {'status': 'uploaded', 'scope': 'uncommitted Play edit', 'versionCode': code, 'sha256': expected,
-            'packageName': app['packageName'], 'track': track['track'], 'trackReleaseStatus': 'draft'}
+        planned = dict(track, releases=[r for r in releases if r is not match] + [desired])
+        api.call('PUT', track_path, body=planned)
+    result = {'status': 'uploaded', 'scope': 'uncommitted Play edit', 'versionCode': code, 'sha256': expected,
+              'packageName': app['packageName'], 'track': track['track'], 'trackReleaseStatus': 'draft'}
+    return result, planned, uploaded or desired != match
+
+
+def track_snapshot(track):
+    records = []
+    for release in track.get('releases', []):
+        normal = dict(release, versionCodes=sorted(str(c) for c in release.get('versionCodes', [])),
+                      releaseNotes=sorted(release.get('releaseNotes', []), key=lambda note: note['language']))
+        country_targeting = release.get('countryTargeting')
+        if country_targeting:
+            normal['countryTargeting'] = dict(country_targeting, countries=sorted(country_targeting.get('countries', [])))
+        records.append(json.dumps(normal, sort_keys=True))
+    return dict(track, releases=sorted(records))
+
+
+def verify_draft_snapshot(api, base, result, planned):
+    track = api.call('GET', base + '/tracks/' + quote(result['track'], safe=''))
+    if track is None or track_snapshot(track) != track_snapshot(planned):
+        raise PlayError('The Play track did not match the requested draft, release notes and existing releases.')
+    remote = find_bundle(api, base, result['versionCode']) or {}
+    if remote.get('sha256', '').lower() != result['sha256']:
+        raise PlayError('The Play draft bundle does not match the requested SHA-256.')
+
+
+def open_draft_edit(api, pointer, state, bundle):
+    eid = state.get('id')
+    expires = state.get('expiryTimeSeconds')
+    if eid and (not expires or int(expires) > time.time()):
+        if state.get('actor') != api.actor:
+            raise PlayError('The staged edit belongs to another service account. Use its credentials or a separate release workspace.')
+        if api.call('GET', 'edits/' + quote(eid, safe='')) is not None:
+            if state.get('draftBundle') != bundle:
+                raise PlayError('The open Play edit belongs to a different operation or build. Finish it before saving this release draft.')
+            return eid, False
+    opened = api.call('POST', 'edits', body={})
+    state.clear()
+    state.update(id=opened['id'], actor=api.actor, draftBundle=bundle, expiryTimeSeconds=opened.get('expiryTimeSeconds'))
+    save(pointer, state)
+    return opened['id'], True
+
+
+def commit_draft(api, base, allow_automatic_review):
+    params = {'changesInReviewBehavior': 'ERROR_IF_IN_REVIEW'}
+    try:
+        api.call('POST', base + ':commit', params=dict(params, changesNotSentForReview='true'))
+    except PlayError as error:
+        if error.status_code != 400 or error.api_message != AUTOMATIC_REVIEW_REQUIRED:
+            raise
+        if not allow_automatic_review:
+            return False
+        api.call('POST', base + ':commit', params=params)
+    return True
+
+
+def read_committed_draft(api, result, planned):
+    fresh_id = api.call('POST', 'edits', body={})['id']
+    base = 'edits/' + quote(fresh_id, safe='')
+    try:
+        verify_draft_snapshot(api, base, result, planned)
+    finally:
+        api.call('DELETE', base)
+
+
+def draft(app, root, credentials, *, allow_automatic_review=False):
+    package = app.get('packageName')
+    track = app.get('track', 'production')
+    result = {'status': 'blocked', 'packageName': package, 'track': track, 'consoleUrl': CONSOLE,
+              'consolePath': 'Production > Releases' if track == 'production' else 'Testing > Releases'}
+    try:
+        if not valid_package_name(package):
+            raise PlayError('Provide a valid Google Play packageName.')
+        file, inspection = inspect_artifact(app, root)
+        code = version_code(app)
+        if not app.get('releaseName'):
+            app = dict(app, releaseName=inspection.get('versionName') or code)
+        result.update(version=inspection.get('versionName'), releaseName=app['releaseName'])
+        wanted = release_spec(app)
+        bundle = {'track': track, 'versionCode': code, 'sha256': digest(file)}
+        api = PlayClient(credentials, package)
+        with state_file(root, package) as (pointer, state):
+            eid, fresh = open_draft_edit(api, pointer, state, bundle)
+            base = 'edits/' + quote(eid, safe='')
+            result.update(bundle, scope='uncommitted Play edit',
+                          edit={'id': eid, 'expiryTimeSeconds': state.get('expiryTimeSeconds')})
+            staged, planned, changed = stage_release(api, app, base, file, bundle['sha256'], wanted)
+            result.update(staged, status='blocked')
+            verify_draft_snapshot(api, base, result, planned)
+            if fresh and not changed:
+                pointer.unlink(missing_ok=True)
+                api.call('DELETE', base)
+            else:
+                api.call('POST', base + ':validate')
+                try:
+                    committed = commit_draft(api, base, allow_automatic_review)
+                except PlayError as error:
+                    if error.status_code is None or error.status_code >= 500:
+                        result.update(status='partial', scope='unconfirmed Play commit', verified=False)
+                    raise
+                if not committed:
+                    return dict(result, requiresAutomaticReviewApproval=True, reason=(
+                        'Google Play requires a commit that may send app changes for review. Approval is required to save this draft.'))
+                result.update(committed=True, verified=False, status='partial', scope='saved Play release')
+                result.pop('edit')
+                pointer.unlink(missing_ok=True)
+                read_committed_draft(api, result, planned)
+        result.pop('edit', None)
+        return dict(result, status='draft', scope='saved Play release', committed=True, verified=True,
+                    artifactInspection=inspection)
+    except PlayError as error:
+        return dict(result, reason=str(error))
 
 
 def summaries(api, track, *, allow_missing=False):
@@ -493,7 +624,7 @@ def do_online(action, app, root, api, images, artifact_file=None):
         base = 'edits/' + quote(eid, safe='')
         try:
             if action == 'upload':
-                result = draft(api, app, base, artifact_file)
+                result, _, _ = stage_release(api, app, base, artifact_file, digest(artifact_file), release_spec(app))
             else:
                 write = action == 'apply'
                 checked = {'listingFields': {}, 'images': {}, 'products': {}}
@@ -533,12 +664,16 @@ def do_online(action, app, root, api, images, artifact_file=None):
                 api.call('DELETE', base)
 
 
+def valid_package_name(package):
+    return isinstance(package, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+', package) is not None
+
+
 def execute(action, manifest, root, credentials):
     app = manifest['platforms']['google']
     gaps = []
     package = app.get('packageName')
     try:
-        valid_package = isinstance(package, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+', package)
+        valid_package = valid_package_name(package)
         if not valid_package:
             gaps.append('Provide a valid Google Play packageName.')
             if action != 'plan':

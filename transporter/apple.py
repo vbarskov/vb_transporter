@@ -3,7 +3,8 @@ from .apple_client import ApiError, Client, attrs, changed, first, project_file,
 from .assets import validate_asset
 from .apple_media import Screenshots
 from .apple_purchases import app_commerce, sync_purchases, validate_commerce, validate_purchase
-from .apple_release import PLATFORMS, delivery_status, find_build, review_submission, submit, upload
+from .apple_release import (PLATFORMS, delivery_status, find_build, release_artifact, review_submission,
+                            save_manual_version, submit, upload, wait_for_build)
 
 INFO = {"name": "name", "subtitle": "subtitle", "privacyUrl": "privacyPolicyUrl",
         "privacyChoicesUrl": "privacyChoicesUrl"}
@@ -15,6 +16,9 @@ CATEGORIES = ("primaryCategory", "secondaryCategory", "primarySubcategoryOne", "
               "secondarySubcategoryOne", "secondarySubcategoryTwo")
 EDITABLE = {"PREPARE_FOR_SUBMISSION", "DEVELOPER_REJECTED", "REJECTED", "METADATA_REJECTED", "INVALID_BINARY"}
 IN_REVIEW = {"WAITING_FOR_REVIEW", "IN_REVIEW", "PENDING_DEVELOPER_RELEASE", "READY_FOR_DISTRIBUTION"}
+RELEASE_HISTORY = {"READY_FOR_DISTRIBUTION", "READY_FOR_SALE", "REPLACED_WITH_NEW_VERSION",
+                   "DEVELOPER_REMOVED_FROM_SALE", "REMOVED_FROM_SALE", "PROCESSING_FOR_DISTRIBUTION",
+                   "PROCESSING_FOR_APP_STORE"}
 FIRST_IAP_PATH = ("Add the app version for review, then go to Monetization > In-App Purchases, click Edit and "
                   "Add for Review to add the first purchases to the same draft submission.")
 
@@ -126,6 +130,110 @@ def select_version(api, cfg, app_id, write, gaps):
     if not version:
         gaps.append(f"Apple {cfg['platform']} version {cfg['version']} is missing. Run apply to create its draft.")
     return version
+
+
+def draft_notes(cfg):
+    notes = {}
+    locales = cfg.get("locales", {})
+    if not isinstance(locales, dict):
+        raise ValueError("Apple locales must be a mapping of language codes to listings.")
+    for locale, listing in locales.items():
+        if not isinstance(listing, dict):
+            raise ValueError(f"{locale} must contain an Apple listing.")
+        value = listing.get("whatsNew")
+        if value is not None and (not isinstance(value, str) or len(value) > 4000):
+            raise ValueError(f"{locale}.whatsNew must be text up to 4000 characters.")
+        if value and value.strip():
+            notes[locale] = value
+    return notes
+
+
+def draft_version_state(version):
+    state = attrs(version).get("appVersionState") or attrs(version).get("appStoreState")
+    if state not in EDITABLE:
+        raise ValueError(f"The target Apple version is not an editable draft ({state or 'unknown state'}).")
+    return state
+
+
+def validate_draft_build(build):
+    fields = attrs(build)
+    if fields.get("expired") or fields.get("buildAudienceType") == "INTERNAL_ONLY":
+        raise ValueError("The selected build is expired or internal-only. Use an App Store-eligible build.")
+    if fields.get("processingState") in {"FAILED", "INVALID"}:
+        raise ValueError("Apple rejected this build. Check the delivery in TestFlight and use a new build number.")
+
+
+def sync_draft_notes(api, app_id, cfg, version, notes):
+    if not notes:
+        return []
+    history = api.list("/v1/apps/" + app_id + "/appStoreVersions", {"filter[platform]": cfg["platform"]})
+    if not any(r["id"] != version["id"] and attrs(r).get("platform") == cfg["platform"]
+               and ({attrs(r).get("appVersionState"), attrs(r).get("appStoreState")} & RELEASE_HISTORY) for r in history):
+        return sorted(notes)
+    path = "/v1/appStoreVersionLocalizations"
+    version_id = version["id"]
+    version_locales = "/v1/appStoreVersions/" + version_id + "/appStoreVersionLocalizations"
+    by_locale = {attrs(r)["locale"]: r for r in api.list(version_locales)}
+    for locale, text in notes.items():
+        sync_row(api, path, "appStoreVersionLocalizations", by_locale.get(locale), {"whatsNew": text},
+                 {"locale": locale}, {"appStoreVersion": ref("appStoreVersions", version_id)}, True, [], locale)
+    verified = {attrs(r)["locale"]: attrs(r).get("whatsNew") for r in api.list(version_locales)}
+    if any(verified.get(locale) != text for locale, text in notes.items()):
+        raise RuntimeError("Apple has not confirmed the localized What's New text.")
+    return []
+
+
+def draft(api, cfg, app_id, root, credentials):
+    if not cfg.get("buildNumber"):
+        raise ValueError("Set the exact Apple buildNumber for the draft.")
+    notes = draft_notes(cfg)
+    version = select_version(api, cfg, app_id, False, [])
+    if version:
+        draft_version_state(version)
+    build = find_build(api, app_id, cfg)
+    validate_draft_build(build or {})
+    delivery = {}
+    if not build:
+        if cfg.get("artifact"):
+            release_artifact(cfg, root)
+        else:
+            delivery = delivery_status(api, app_id, cfg)
+            if not delivery or delivery["uploadState"] == "FAILED":
+                raise ValueError("Provide the signed artifact or the exact build already delivered to App Store Connect.")
+    if not version:
+        try:
+            version = select_version(api, cfg, app_id, True, [])
+        except ApiError as exc:
+            if exc.status != 409 or not (version := select_version(api, cfg, app_id, False, [])):
+                raise
+        draft_version_state(version)
+    version_path = "/v1/appStoreVersions/" + version["id"]
+    attached = api.get(version_path + "/build", optional=True)
+    if attached and (not build or attached["id"] != build["id"]):
+        raise ValueError("A different build is already attached. Select the intended build on the version page.")
+    if not build and not delivery:
+        delivery = upload(api, app_id, cfg, root, credentials)
+    build = wait_for_build(api, app_id, cfg, build)
+    validate_draft_build(build or {})
+    processing = attrs(build or {}).get("processingState") or delivery.get("processingState")
+    ready = build if processing == "VALID" else None
+    current = api.get(version_path)
+    draft_version_state(current)
+    skipped = sync_draft_notes(api, app_id, cfg, current, notes)
+    confirmed, attached = save_manual_version(api, current, ready)
+    state = draft_version_state(confirmed)
+    if attrs(confirmed).get("versionString") != cfg["version"] or attrs(confirmed).get("platform") != cfg["platform"]:
+        raise RuntimeError("Apple returned a different platform or version while verifying the draft.")
+    base = "https://appstoreconnect.apple.com/apps/" + app_id + "/distribution"
+    return {"status": "draft" if attached else "partial", "scope": "App Store Connect version",
+            "appId": app_id, "versionId": confirmed["id"], "versionState": state,
+            "platform": cfg["platform"], "version": cfg["version"], "buildNumber": str(cfg["buildNumber"]),
+            "buildId": build and build["id"], "attachedBuildId": attached and attached["id"],
+            "processingState": processing, "releaseType": "MANUAL",
+            "verifiedWhatsNewLocales": sorted(set(notes) - set(skipped)), "skippedWhatsNewLocales": skipped,
+            "consoleUrl": base + "/ios/version/inflight" if cfg["platform"] == "IOS" else base,
+            **{k: delivery[k] for k in ("uploadId", "uploadState") if k in delivery},
+            "gaps": [] if attached else ["Apple is processing the build. Run draft again to attach it when valid."]}
 
 
 def sync_listings(api, app_id, cfg, version, write, media, gaps):
@@ -270,7 +378,7 @@ def execute(action, manifest, root, credentials):
         raise ValueError("Unsupported Apple platform.")
     if action == "plan":
         return plan(cfg, root)
-    if action not in {"connect", "apply", "verify", "readiness", "upload", "submit"}:
+    if action not in {"connect", "apply", "verify", "readiness", "upload", "draft", "submit"}:
         raise ValueError(f"Unsupported Apple action {action}")
     api = Client(credentials)
     app = app_for(api, cfg)
@@ -282,6 +390,8 @@ def execute(action, manifest, root, credentials):
         raise ValueError("Configure the target Apple marketing version.")
     if action == "upload":
         return upload(api, app_id, cfg, root, credentials)
+    if action == "draft":
+        return draft(api, cfg, app_id, root, credentials)
     for_review = action == "readiness"
     media_checks = {} if for_review else None
     offline = plan(cfg, root, media_checks)
